@@ -36,6 +36,7 @@ for path, settings in [
     it = app.Item(path)
     it.info = app.probe(path)
     it.settings = settings
+    est = app.estimate_size(it)
     out = app.unique_gif_path(it, tmp)
     progress = []
     app.convert(it, out, progress.append, [], threading.Event())
@@ -43,7 +44,8 @@ for path, settings in [
     expected = it.frame_estimate()
     print(f"{it.name}: {g.size} {g.n_frames} frames (expected ~{expected}), "
           f"{os.path.getsize(out)} bytes, alpha={it.info['alpha']}, "
-          f"transparency={'transparency' in g.info}, progress->{progress[-1] if progress else None}")
+          f"transparency={'transparency' in g.info}, progress->{progress[-1] if progress else None}, "
+          f"size estimate {est} ({(est or 0) / os.path.getsize(out):.0%} of the real size)")
     if g.size != (settings["width"], settings["height"]) or abs(g.n_frames - expected) > 3:
         ok = False
     if it.info["alpha"] and "transparency" not in g.info:

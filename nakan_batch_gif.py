@@ -28,6 +28,7 @@ from pathlib import Path
 
 import customtkinter as ctk
 from PIL import Image
+import tkinter as tk
 from tkinter import filedialog
 
 try:
@@ -38,7 +39,7 @@ except Exception:  # the app still works, just without drag and drop
 
 APP_NAME = "Nakan Batch GIF"
 APP_ID = "NakanBatchGIF"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 SITE_URL = "https://nakan.me/freebies"
 
 IS_WIN = sys.platform.startswith("win")
@@ -182,10 +183,10 @@ def probe(path: str) -> dict:
             "decoder": decoder, "codec": codec}
 
 
-def grab_frame(path: str, info: dict, width: int = 320):
-    """One frame from ~10% into the clip, as a PIL image."""
+def grab_frame(path: str, info: dict, width: int = 320, at=None):
+    """One frame as a PIL image: at `at` seconds, or ~10% into the clip."""
     t = min(max(info["duration"] * 0.1, 0), 3) if info["duration"] else 0
-    for at in (t, 0):
+    for at in ((at,) if at is not None else (t, 0)):
         cmd = [ffmpeg_path(), "-hide_banner", "-loglevel", "error"]
         if info.get("decoder"):
             cmd += ["-c:v", info["decoder"]]
@@ -202,6 +203,53 @@ def grab_frame(path: str, info: dict, width: int = 320):
         except Exception:
             pass
     return None
+
+
+def build_strip(path: str, info: dict, width: int = 480, max_frames: int = 240):
+    """Small frames across the whole clip, decoded once, so scrubbing the trim is instant.
+    Returns (times, encoded images) or None."""
+    dur = info.get("duration") or 0
+    if dur <= 0:
+        return None
+    rate = min(15.0, max_frames / dur)
+    alpha = info.get("alpha")
+    if alpha:
+        width = min(width, 360)
+    cmd = [ffmpeg_path(), "-hide_banner", "-loglevel", "error", "-nostdin"]
+    if info.get("decoder"):
+        cmd += ["-c:v", info["decoder"]]
+    cmd += ["-i", path, "-an", "-vf", f"fps={rate:.5f},scale={width}:-2:flags=bilinear",
+            "-f", "image2pipe"]
+    cmd += (["-c:v", "png", "-pix_fmt", "rgba", "-compression_level", "1"] if alpha
+            else ["-c:v", "mjpeg", "-q:v", "5", "-pix_fmt", "yuvj420p"])
+    cmd.append("-")
+    try:
+        p = run_capture(cmd, timeout=240)
+    except Exception:
+        return None
+    data = p.stdout or b""
+    frames = []
+    if alpha:
+        end_marker = b"IEND\xaeB`\x82"
+        pos = 0
+        while True:
+            i = data.find(end_marker, pos)
+            if i < 0:
+                break
+            frames.append(data[pos:i + len(end_marker)])
+            pos = i + len(end_marker)
+    else:
+        pos = 0
+        while True:
+            a = data.find(b"\xff\xd8", pos)
+            b = data.find(b"\xff\xd9", a + 2) if a >= 0 else -1
+            if a < 0 or b < 0:
+                break
+            frames.append(data[a:b + 2])
+            pos = b + 2
+    if not frames:
+        return None
+    return [i / rate for i in range(len(frames))], frames
 
 
 def checker(img: Image.Image) -> Image.Image:
@@ -539,6 +587,36 @@ def convert(item: Item, out_path: str, on_progress, procs: list, cancel: threadi
                 pass
 
 
+def estimate_size(item: Item, sample_frames: int = 15):
+    """Encode ~15 frames from the middle of the chosen range with the real settings
+    and scale the size up to the whole GIF (like Gifski on the Mac does)."""
+    total = item.frame_estimate()
+    if total <= 0:
+        return None
+    s = dict(item.settings)
+    start, end = item.segment()
+    n = min(sample_frames, total if not s.get("bounce") else total // 2 or 1)
+    span = n / s["fps"] * s["speed"]  # source seconds that give n frames
+    mid = (start + end) / 2
+    a = max(start, min(mid - span / 2, end - span))
+    sample = Item(item.path)
+    sample.info = item.info
+    s.update(start=a, end=min(end, a + span), bounce=False, loop="Forever")
+    sample.settings = s
+    fd, out = tempfile.mkstemp(suffix=".gif", prefix="nbg_est")
+    os.close(fd)
+    try:
+        convert(sample, out, lambda v: None, [], threading.Event())
+        size = os.path.getsize(out)
+        got = max(sample.frame_estimate(), 1)
+        return int(size / got * total)
+    finally:
+        try:
+            os.remove(out)
+        except Exception:
+            pass
+
+
 # ---------------------------------------------------------------- UI pieces
 
 if HAS_DND:
@@ -564,6 +642,113 @@ ROW_SEL = "gray24"
 OK = "#5fd38d"
 WARN = "#ffb86b"
 ERR = "#ff7b72"
+
+
+class TrimBar(tk.Canvas):
+    """Timeline with a start and an end handle. Drag them; the app shows the frame live."""
+
+    PAD = 12
+
+    def __init__(self, master, bg, scale, on_drag, on_release):
+        self.sc = scale
+        super().__init__(master, height=int(46 * scale), bg=bg, highlightthickness=0, bd=0)
+        self.on_drag, self.on_release = on_drag, on_release
+        self.dur, self.start, self.end, self.step = 0.0, 0.0, 0.0, 1 / 30
+        self.active = None
+        self.hover = None
+        self.enabled = False
+        self.bind("<Configure>", lambda e: self.draw())
+        self.bind("<ButtonPress-1>", self._press)
+        self.bind("<B1-Motion>", self._motion)
+        self.bind("<ButtonRelease-1>", self._release)
+        self.bind("<Motion>", self._hover)
+        self.bind("<Leave>", lambda e: self._set_hover(None))
+
+    def set(self, dur, start, end, step, enabled=True):
+        self.dur = max(dur, 0.0)
+        self.step = step if step > 0 else 1 / 30
+        self.start = max(0.0, min(start, self.dur))
+        self.end = max(self.start, min(end, self.dur)) if self.dur else 0.0
+        self.enabled = enabled and self.dur > 0
+        self.draw()
+
+    def _x(self, t):
+        w = self.winfo_width()
+        p = self.PAD * self.sc
+        return p + (t / self.dur) * (w - 2 * p) if self.dur else p
+
+    def _t(self, x):
+        w = self.winfo_width()
+        p = self.PAD * self.sc
+        t = (x - p) / max(w - 2 * p, 1) * self.dur
+        t = round(t / self.step) * self.step
+        return max(0.0, min(t, self.dur))
+
+    def draw(self):
+        self.delete("all")
+        w, sc = self.winfo_width(), self.sc
+        if w < 20:
+            return
+        y = 15 * sc
+        p = self.PAD * sc
+        self.create_line(p, y, w - p, y, fill="#3a3a3a", width=6 * sc, capstyle="round")
+        if not self.enabled:
+            return
+        xs, xe = self._x(self.start), self._x(self.end)
+        self.create_line(xs, y, xe, y, fill=ACCENT, width=6 * sc, capstyle="round")
+        for which, x in (("start", xs), ("end", xe)):
+            hot = which in (self.active, self.hover)
+            hw, hh = (6 if hot else 5) * sc, (13 if hot else 11) * sc
+            self.create_rectangle(x - hw, y - hh, x + hw, y + hh, fill="#f3f3f3" if not hot else "#ffffff",
+                                  outline=ACCENT if hot else "#9a9a9a", width=max(1, int(2 * sc)))
+        font = ("TkDefaultFont", max(8, int(9 * sc)))
+        ts, te = fmt_time(self.start) + " s", fmt_time(self.end) + " s"
+        self.create_text(max(xs, p), 38 * sc, text=ts, fill="#9a9a9a", font=font, anchor="w" if xs < w / 2 else "e")
+        self.create_text(min(xe, w - p), 38 * sc, text=te, fill="#9a9a9a", font=font,
+                         anchor="e" if xe > w / 2 or xe - xs > 60 * sc else "w")
+
+    def _nearest(self, x):
+        ds, de = abs(x - self._x(self.start)), abs(x - self._x(self.end))
+        if abs(ds - de) < 1:
+            return "end" if x > self._x(self.end) else "start"
+        return "start" if ds < de else "end"
+
+    def _set_hover(self, which):
+        if which != self.hover:
+            self.hover = which
+            self.draw()
+
+    def _hover(self, e):
+        if self.enabled and not self.active:
+            n = self._nearest(e.x)
+            x = self._x(self.start if n == "start" else self.end)
+            self._set_hover(n if abs(e.x - x) < 14 * self.sc else None)
+            self.configure(cursor="sb_h_double_arrow" if self.hover else "hand2")
+
+    def _press(self, e):
+        if not self.enabled:
+            return
+        self.active = self._nearest(e.x)
+        self._motion(e)
+
+    def _motion(self, e):
+        if not self.active:
+            return
+        t = self._t(e.x)
+        if self.active == "start":
+            self.start = min(t, max(self.end - self.step, 0))
+            value = self.start
+        else:
+            self.end = max(t, min(self.start + self.step, self.dur))
+            value = self.end
+        self.draw()
+        self.on_drag(self.active, value)
+
+    def _release(self, _e):
+        if self.active:
+            which, self.active = self.active, None
+            self.draw()
+            self.on_release(which)
 
 
 class Row(ctk.CTkFrame):
@@ -649,6 +834,9 @@ class Row(ctk.CTkFrame):
                 bits.append("bounce")
             if it.info.get("alpha"):
                 bits.append("alpha")
+            est = self.app._est_cache.get(self.app._est_key(it)) if it.settings else None
+            if est:
+                bits.append(f"≈ {fmt_size(est)}")
             self.info.configure(text="  ·  ".join(bits))
         st = it.status
         show_bar = st in ("converting",)
@@ -727,6 +915,19 @@ class App(_Base):
         self._ui_loading = False
         self._dirty: set = set()
         self._preview_img = None
+        self._preview_pil = None
+        self._preview_for = None      # (item id, what) currently shown
+        self._strips: dict = {}       # item id -> (times, encoded frames)
+        self._strip_busy: set = set()
+        self._frame_req = None        # latest exact-frame request
+        self._frame_evt = threading.Event()
+        self._est_cache: dict = {}
+        self._est_req = None
+        self._est_evt = threading.Event()
+        self._est_after = None
+        self._sash_pending = False
+        threading.Thread(target=self._frame_loop, daemon=True).start()
+        threading.Thread(target=self._estimate_loop, daemon=True).start()
         self._build()
         self._update_panel()
         self.after(80, self._poll)
@@ -744,7 +945,7 @@ class App(_Base):
         self.grid_rowconfigure(1, weight=1)
 
         head = ctk.CTkFrame(self, fg_color="transparent")
-        head.grid(row=0, column=0, columnspan=2, sticky="ew", padx=20, pady=(16, 8))
+        head.grid(row=0, column=0, columnspan=3, sticky="ew", padx=20, pady=(16, 8))
         head.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(head, text=APP_NAME, font=ctk.CTkFont(size=22, weight="bold")).grid(
             row=0, column=0, sticky="w")
@@ -755,7 +956,7 @@ class App(_Base):
 
         # queue
         left = ctk.CTkFrame(self, fg_color="transparent")
-        left.grid(row=1, column=0, sticky="nsew", padx=(20, 10))
+        left.grid(row=1, column=0, sticky="nsew", padx=(20, 0))
         left.grid_columnconfigure(0, weight=1)
         left.grid_rowconfigure(1, weight=1)
         bar = ctk.CTkFrame(left, fg_color="transparent")
@@ -779,15 +980,35 @@ class App(_Base):
         self.empty.grid(row=0, column=0, pady=160)
         self.empty.bind("<Button-1>", lambda e: self._pick_files())
 
+        # drag handle between the list and the settings
+        self.sash = ctk.CTkFrame(self, width=14, fg_color="transparent", cursor="sb_h_double_arrow")
+        self.sash.grid(row=1, column=1, sticky="ns")
+        self.grip = ctk.CTkFrame(self.sash, width=4, height=48, corner_radius=2, fg_color="gray30",
+                                 cursor="sb_h_double_arrow")
+        self.grip.place(relx=0.5, rely=0.5, anchor="center")
+        for w in (self.sash, self.grip):
+            w.bind("<B1-Motion>", self._sash_drag)
+            w.bind("<ButtonRelease-1>", self._sash_release)
+            w.bind("<Enter>", lambda e: self.grip.configure(fg_color=ACCENT))
+            w.bind("<Leave>", lambda e: self.grip.configure(fg_color="gray30"))
+
         # settings panel
-        self.panel = ctk.CTkScrollableFrame(self, width=330, corner_radius=10)
-        self.panel.grid(row=1, column=1, sticky="ns", padx=(10, 20))
+        self.panel_w = float(self.settings.get("panel_width", 380))
+        self.panel_box = ctk.CTkFrame(self, corner_radius=10)
+        self.panel_box.grid(row=1, column=2, sticky="ns", padx=(0, 20))
+        self.panel_box.grid_rowconfigure(1, weight=1)
+        self.panel_box.grid_columnconfigure(0, weight=1)
+        top = ctk.CTkFrame(self.panel_box, fg_color="transparent")  # preview + trim stay in view
+        top.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 4))
+        top.grid_columnconfigure(0, weight=1)
+        self.panel = ctk.CTkScrollableFrame(self.panel_box, width=self.panel_w, fg_color="transparent")
+        self.panel.grid(row=1, column=0, sticky="nsew", padx=(2, 2), pady=(0, 6))
         self.panel.grid_columnconfigure(0, weight=1)
-        self._build_panel(self.panel)
+        self._build_panel(top, self.panel)
 
         # bottom bar
         bottom = ctk.CTkFrame(self)
-        bottom.grid(row=2, column=0, columnspan=2, sticky="ew", padx=20, pady=(12, 16))
+        bottom.grid(row=2, column=0, columnspan=3, sticky="ew", padx=20, pady=(12, 16))
         bottom.grid_columnconfigure(3, weight=1)
         ctk.CTkLabel(bottom, text="Save GIFs", text_color="gray70").grid(row=0, column=0, padx=(12, 8), pady=10)
         self.out_mode = ctk.StringVar(value=self.settings.get("out_mode", "Next to each video"))
@@ -833,13 +1054,21 @@ class App(_Base):
         self.bind_all(f"<{mod}-c>", self._key_copy)
         self.bind_all(f"<{mod}-o>", lambda e: self._pick_files())
 
-    def _build_panel(self, p):
-        self.preview = ctk.CTkLabel(p, text="No video selected", width=310, height=150,
+    def _build_panel(self, top, p):
+        pw = self._preview_box()[0]
+        self.preview = ctk.CTkLabel(top, text="No video selected", width=pw, height=round(pw * 9 / 16),
                                     fg_color="gray12", corner_radius=8, text_color="gray45")
-        self.preview.grid(row=0, column=0, sticky="ew", pady=(4, 8))
+        self.preview.grid(row=0, column=0, sticky="ew")
+        bg = self.panel_box._apply_appearance_mode(self.panel_box.cget("fg_color"))
+        self.trimbar = TrimBar(top, bg, ctk.ScalingTracker.get_widget_scaling(self),
+                               self._trim_drag, self._trim_release)
+        self.trimbar.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        trim = ctk.CTkFrame(top, fg_color="transparent")
+        trim.grid(row=2, column=0, sticky="ew")
+        ctk.CTkLabel(trim, text="Trim", text_color="gray70").grid(row=0, column=0, padx=(0, 8))
         self.sel_label = ctk.CTkLabel(p, text="", anchor="w", font=ctk.CTkFont(size=13, weight="bold"),
-                                      wraplength=300, justify="left")
-        self.sel_label.grid(row=1, column=0, sticky="ew", pady=(0, 0))
+                                      wraplength=pw, justify="left")
+        self.sel_label.grid(row=1, column=0, sticky="ew", pady=(4, 0))
         self.src_label = ctk.CTkLabel(p, text="", anchor="w", text_color="gray55",
                                       font=ctk.CTkFont(size=11))
         self.src_label.grid(row=2, column=0, sticky="ew", pady=(0, 6))
@@ -879,17 +1108,13 @@ class App(_Base):
         self.speed.grid(row=8, column=0, sticky="ew", pady=(0, 10))
 
         # trim
-        ctk.CTkLabel(p, text="Trim (seconds or m:ss)", text_color="gray70", anchor="w").grid(
-            row=9, column=0, sticky="w")
-        trim = ctk.CTkFrame(p, fg_color="transparent")
-        trim.grid(row=10, column=0, sticky="ew")
-        self.start_entry = ctk.CTkEntry(trim, width=90, placeholder_text="start")
-        self.start_entry.grid(row=0, column=0)
-        ctk.CTkLabel(trim, text="→", text_color="gray60").grid(row=0, column=1, padx=8)
-        self.end_entry = ctk.CTkEntry(trim, width=90, placeholder_text="end")
-        self.end_entry.grid(row=0, column=2)
+        self.start_entry = ctk.CTkEntry(trim, width=80, placeholder_text="start")
+        self.start_entry.grid(row=0, column=1)
+        ctk.CTkLabel(trim, text="→", text_color="gray60").grid(row=0, column=2, padx=6)
+        self.end_entry = ctk.CTkEntry(trim, width=80, placeholder_text="end")
+        self.end_entry.grid(row=0, column=3)
         ctk.CTkButton(trim, text="Reset", width=54, height=28, fg_color="gray25", hover_color="gray30",
-                      command=self._trim_reset).grid(row=0, column=3, padx=(8, 0))
+                      command=self._trim_reset).grid(row=0, column=4, padx=(8, 0))
         for e in (self.start_entry, self.end_entry):
             e.bind("<Key>", lambda _e: self._dirty.add("trim"), add="+")
             e.bind("<Return>", lambda _e: self._trim_typed())
@@ -897,7 +1122,7 @@ class App(_Base):
 
         # loop
         loop = ctk.CTkFrame(p, fg_color="transparent")
-        loop.grid(row=11, column=0, sticky="ew", pady=(12, 0))
+        loop.grid(row=12, column=0, sticky="ew", pady=(12, 0))
         ctk.CTkLabel(loop, text="Loop", text_color="gray70").grid(row=0, column=0, padx=(0, 8))
         self.loop = ctk.StringVar(value="Forever")
         self.loop_menu = ctk.CTkOptionMenu(loop, variable=self.loop, values=list(LOOPS), width=120,
@@ -914,15 +1139,15 @@ class App(_Base):
 
         self.est_label = ctk.CTkLabel(p, text="", anchor="w", text_color="gray55",
                                       font=ctk.CTkFont(size=11))
-        self.est_label.grid(row=12, column=0, sticky="ew", pady=(10, 8))
+        self.est_label.grid(row=13, column=0, sticky="ew", pady=(10, 8))
 
         self.apply_all_btn = ctk.CTkButton(p, text="Use these settings on all videos", height=30,
                                            fg_color="gray25", hover_color="gray30", command=self._apply_all)
-        self.apply_all_btn.grid(row=13, column=0, sticky="ew", pady=(0, 6))
+        self.apply_all_btn.grid(row=14, column=0, sticky="ew", pady=(0, 6))
         self.default_btn = ctk.CTkButton(p, text="Make these the default for new videos", height=30,
                                          fg_color="transparent", border_width=1, border_color="gray30",
                                          hover_color="gray25", command=self._save_default)
-        self.default_btn.grid(row=14, column=0, sticky="ew", pady=(0, 8))
+        self.default_btn.grid(row=15, column=0, sticky="ew", pady=(0, 8))
 
         self.panel_widgets = [self.w_entry, self.h_entry, self.lock_box, self.scale_seg,
                               self.start_entry, self.end_entry, self.loop_menu, self.bounce_box,
@@ -985,13 +1210,17 @@ class App(_Base):
             info = probe(it.path)
             it.info = info
             d = self.defaults
-            w = min(info["w"], int(d["max_width"]))
+            limit = int(d["max_width"])  # applies to the longer side, so vertical videos stay small too
+            if info["w"] >= info["h"]:
+                w = min(info["w"], limit)
+            else:
+                w = max(16, round(min(info["h"], limit) * it.aspect))
             h = max(1, round(w / it.aspect))
             it.settings = {"width": w, "height": h, "lock": True,
                            "fps": int(min(d["fps"], max(1, round(info["fps"])))),
                            "quality": int(d["quality"]), "speed": float(d["speed"]),
                            "start": None, "end": None, "loop": d["loop"], "bounce": bool(d["bounce"])}
-            img = grab_frame(it.path, info, 320)
+            img = grab_frame(it.path, info, 640)
             it.thumb = checker(img) if img is not None else None
             it.status = "ready"
         except Exception as e:
@@ -1090,22 +1319,18 @@ class App(_Base):
             for s in (self.fps, self.quality, self.speed):
                 s.enable(on)
             if not self.selected:
+                self._preview_for = None
+                self._preview_pil = None
+                self._preview_img = None
                 self.preview.configure(image=None, text="No video selected" if not self.items
                                        else "Select a video to set it up")
-                self._preview_img = None
+                self.trimbar.set(0, 0, 0, 1, enabled=False)
                 self.sel_label.configure(text="")
                 self.src_label.configure(text="")
                 self.est_label.configure(text="")
                 return
             first = items[0] if items else self.selected[0]
-            if first.thumb is not None:
-                img = first.thumb
-                scale = min(310 / img.width, 150 / img.height)
-                self._preview_img = ctk.CTkImage(img, img, size=(int(img.width * scale), int(img.height * scale)))
-                self.preview.configure(image=self._preview_img, text="")
-            else:
-                self._preview_img = None
-                self.preview.configure(image=None, text="Reading…" if first.status == "loading" else "No preview")
+            self._show_item_preview(first)
             if len(self.selected) > 1:
                 self.sel_label.configure(text=f"{len(self.selected)} videos selected")
                 self.src_label.configure(text="Changes apply to all of them. Size keeps each one's ratio.")
@@ -1119,7 +1344,11 @@ class App(_Base):
                     self.src_label.configure(text=first.note)
             if not items:
                 self.est_label.configure(text="")
+                self.trimbar.set(0, 0, 0, 1, enabled=False)
                 return
+            if not self.trimbar.active:
+                st, en = first.segment()
+                self.trimbar.set(first.info["duration"], st, en, 1 / max(first.info["fps"], 1), enabled=on)
             self._dirty.clear()
             s = first.settings
             self._set_entry(self.w_entry, str(s["width"]))
@@ -1158,17 +1387,21 @@ class App(_Base):
             self.est_label.configure(text="")
             return
         frames = sum(i.frame_estimate() for i in items)
+        sizes = [self._est_cache.get(self._est_key(i)) for i in items]
         if len(items) == 1:
             st, en = items[0].segment()
             length = (en - st) / max(items[0].settings["speed"], 0.01)
             if items[0].settings.get("bounce"):
                 length *= 2
-            txt = f"GIF: {length:.1f} s  ·  ≈ {frames} frames"
+            txt = f"GIF: {length:.1f} s  ·  {frames} frames"
         else:
-            txt = f"≈ {frames} frames in total"
-        if frames > 1500:
-            txt += "  ·  that's a big GIF"
+            txt = f"{frames} frames in total"
+        if all(v is not None for v in sizes):
+            txt += f"  ·  ≈ {fmt_size(sum(sizes))}"
+        elif gifski_path():
+            txt += "  ·  estimating size…"
         self.est_label.configure(text=txt)
+        self._schedule_estimate(items)
 
     def _changed(self, items):
         for it in items:
@@ -1252,6 +1485,7 @@ class App(_Base):
             it.settings["end"] = end
         if changed:
             self._changed(changed)
+            self._update_panel()
 
     def _trim_reset(self):
         items = self._editable()
@@ -1282,11 +1516,202 @@ class App(_Base):
         if not src:
             return
         s = src.settings
-        self.defaults = {"max_width": s["width"], "fps": s["fps"], "quality": s["quality"],
+        self.defaults = {"max_width": max(s["width"], s["height"]), "fps": s["fps"], "quality": s["quality"],
                          "speed": s["speed"], "loop": s["loop"], "bounce": s["bounce"]}
         self._save_settings()
-        self._status(f"New videos will start at up to {s['width']} px wide, {s['fps']} fps, quality "
+        self._status(f"New videos will start at up to {max(s['width'], s['height'])} px, {s['fps']} fps, quality "
                      f"{s['quality']}.", "gray65")
+
+    # ---- preview + trim scrubbing
+    def _preview_box(self):
+        w = max(200, int(self.panel_w - 6))
+        aspect = 16 / 9
+        first = next((i for i in self.selected if i.info), None) if hasattr(self, "selected") else None
+        if first:
+            aspect = first.aspect
+        h = max(w * 0.42, min(w / aspect, w * 0.9))
+        try:
+            win_h = self.winfo_height() / ctk.ScalingTracker.get_widget_scaling(self)
+            if win_h > 200:
+                h = min(h, max(170, win_h * 0.42))  # leave room for the settings below
+        except Exception:
+            pass
+        return w, int(h)
+
+    def _show_image(self, img, key):
+        self._preview_pil = img
+        self._preview_for = key
+        bw, bh = self._preview_box()
+        if img is None:
+            self._preview_img = None
+            self.preview.configure(image=None, width=bw, height=bh)
+            return
+        scale = min(bw / img.width, bh / img.height)
+        size = (max(1, int(img.width * scale)), max(1, int(img.height * scale)))
+        self._preview_img = ctk.CTkImage(img, img, size=size)
+        self.preview.configure(image=self._preview_img, text="", width=bw, height=bh)
+
+    def _show_item_preview(self, it):
+        start = it.settings.get("start") if it.settings else None
+        key = (it.id, "start", start)
+        if self._preview_for == key and self._preview_pil is not None:
+            return
+        if it.thumb is None:
+            self._preview_for = None
+            self._show_image(None, None)
+            self.preview.configure(text="Reading…" if it.status == "loading" else "No preview")
+            return
+        img = self._strip_frame(it, start) if start else None
+        self._show_image(img or it.thumb, key)
+        if start:
+            self._request_frame(it, start, key)
+        if it.info and it.id not in self._strips and it.id not in self._strip_busy:
+            self._strip_busy.add(it.id)
+            self.loader.submit(self._make_strip, it)
+
+    def _make_strip(self, it):
+        strip = build_strip(it.path, it.info)
+        self._strips[it.id] = strip or ([], [])
+        self._strip_busy.discard(it.id)
+
+    def _strip_frame(self, it, t):
+        times, frames = self._strips.get(it.id) or ([], [])
+        if not frames:
+            return None
+        import bisect
+        i = min(max(bisect.bisect_left(times, t), 0), len(frames) - 1)
+        if i > 0 and abs(times[i - 1] - t) < abs(times[i] - t):
+            i -= 1
+        try:
+            img = Image.open(io.BytesIO(frames[i]))
+            img.load()
+            return checker(img) if img.mode in ("RGBA", "LA", "P") else img.convert("RGB")
+        except Exception:
+            return None
+
+    def _request_frame(self, it, t, key):
+        self._frame_req = (it, t, key)
+        self._frame_evt.set()
+
+    def _frame_loop(self):
+        while True:
+            self._frame_evt.wait()
+            self._frame_evt.clear()
+            req = self._frame_req
+            if req is None:
+                continue
+            it, t, key = req
+            sc = ctk.ScalingTracker.get_widget_scaling(self)
+            width = int(min(1280, self._preview_box()[0] * sc))
+            width -= width % 2
+            img = grab_frame(it.path, it.info, width, at=t)
+            if img is not None and self._frame_req is req:
+                self.q.put(("frame", it.id, key, checker(img)))
+
+    def _trim_drag(self, which, t):
+        items = self._editable()
+        if not items:
+            return
+        first = items[0]
+        entry = self.start_entry if which == "start" else self.end_entry
+        self._set_entry(entry, fmt_time(t))
+        # the out point shows the last frame that's still in the GIF
+        show_t = max(0.0, t - 1 / max(first.info["fps"], 1)) if which == "end" else t
+        key = (first.id, which, round(show_t, 3))
+        img = self._strip_frame(first, show_t)
+        if img is not None:
+            self._show_image(img, key)
+        self._request_frame(first, show_t, key)
+
+    def _trim_release(self, which):
+        items = self._editable()
+        if not items:
+            return
+        dur = items[0].info["duration"]
+        start = self.trimbar.start if self.trimbar.start > 0.0005 else None
+        end = self.trimbar.end if self.trimbar.end < dur - 0.0005 else None
+        changed = []
+        for it in items:
+            if (it.settings["start"], it.settings["end"]) != (start, end):
+                it.settings["start"], it.settings["end"] = start, end
+                changed.append(it)
+        if changed:
+            self._changed(changed)
+        self._set_entry(self.start_entry, fmt_time(start))
+        self._set_entry(self.end_entry, fmt_time(end))
+
+    def _sash_drag(self, e):
+        sc = ctk.ScalingTracker.get_widget_scaling(self)
+        total = self.winfo_width() / sc
+        x = (e.x_root - self.winfo_rootx()) / sc
+        new = max(320.0, min(total - x - 20 - 7, total - 470))
+        if abs(new - self.panel_w) < 2:
+            return
+        self.panel_w = new
+        if not self._sash_pending:
+            self._sash_pending = True
+            self.after_idle(self._apply_panel_width)
+
+    def _apply_panel_width(self):
+        self._sash_pending = False
+        self.panel.configure(width=self.panel_w)
+        self.sel_label.configure(wraplength=self._preview_box()[0])
+        self._show_image(self._preview_pil, self._preview_for)
+
+    def _sash_release(self, _e):
+        self._apply_panel_width()
+        it = next((i for i in self.selected if i.info), None)
+        if it and self._preview_for and self._preview_for[0] == it.id:
+            # sharper frame at the new size
+            what = self._preview_for
+            t = what[2] if isinstance(what[2], (int, float)) else (it.settings.get("start") or None)
+            if t is not None:
+                self._request_frame(it, t, what)
+        self._save_settings()
+
+    # ---- size estimate
+    @staticmethod
+    def _est_key(it):
+        s = it.settings
+        st, en = it.segment()
+        return (it.id, s["width"], s["height"], s["fps"], s["quality"], s["speed"], round(st, 3),
+                round(en, 3), bool(s.get("bounce")))
+
+    def _schedule_estimate(self, items):
+        rest = [i for i in self.items if i not in items]
+        todo = [i for i in list(items) + rest
+                if i.info and i.settings and self._est_key(i) not in self._est_cache]
+        if not todo or not gifski_path():
+            return
+        if self._est_after:
+            self.after_cancel(self._est_after)
+
+        def go():
+            self._est_after = None
+            self._est_req = list(todo)
+            self._est_evt.set()
+        self._est_after = self.after(500, go)
+
+    def _estimate_loop(self):
+        while True:
+            self._est_evt.wait()
+            self._est_evt.clear()
+            reqs = self._est_req or []
+            for it in reqs:
+                if self._est_req is not reqs:
+                    break  # newer settings came in
+                while self.busy:  # don't compete with a running batch
+                    time.sleep(0.5)
+                key = self._est_key(it)
+                if key in self._est_cache:
+                    continue
+                try:
+                    size = estimate_size(it)
+                except Exception:
+                    size = None
+                if size is not None:
+                    self._est_cache[key] = size
+                    self.q.put(("estimate", it.id))
 
     # ---- output folder
     def _out_mode_changed(self, save=True):
@@ -1306,6 +1731,7 @@ class App(_Base):
     def _save_settings(self):
         self.settings.update({"out_mode": self.out_mode.get(), "outdir": self.outdir.get(),
                               "copy_when_done": bool(self.copy_when_done.get()),
+                              "panel_width": round(self.panel_w),
                               "defaults": self.defaults})
         save_json(SETTINGS_FILE, self.settings)
 
@@ -1490,6 +1916,16 @@ class App(_Base):
                             refresh_panel = True
                 elif kind == "panel":
                     refresh_panel = True
+                elif kind == "frame":
+                    first = next((i for i in self.selected if i.info), None)
+                    if first and first.id == msg[1] and self._frame_req and self._frame_req[2] == msg[2]:
+                        self._show_image(msg[3], msg[2])
+                elif kind == "estimate":
+                    row = self.rows.get(msg[1])
+                    if row:
+                        row.refresh()
+                    if any(i.id == msg[1] for i in self.selected):
+                        self._update_estimate()
                 elif kind == "status":
                     self._status(msg[1], msg[2])
                 elif kind == "finished":
